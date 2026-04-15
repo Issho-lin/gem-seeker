@@ -1,4 +1,7 @@
 import logging
+import json
+
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -152,3 +155,52 @@ def validate_and_fix_plan(plan, enforce_web_search: bool = False, enable_web_sea
             ]
 
     return plan
+
+
+def extract_plan_content(plan_data: str | dict | Any) -> str:
+    """
+    安全地从不同类型的数据结构中提取规划 (Plan) 的内容字符串。
+    
+    Args:
+        plan_data: 包含规划信息的数据，可能是纯字符串、LangChain 的 AIMessage 对象、
+                   或者包含 'content' 字段的字典。
+        
+    Returns:
+        str: 统一提取出的规划内容字符串。
+             如果输入是字典，则序列化为 JSON 字符串；其他类型则尝试提取其原始字符串。
+    """
+    if isinstance(plan_data, str):
+        # 1. 最简单的情况：如果已经是纯字符串，直接原样返回
+        return plan_data
+    elif hasattr(plan_data, 'content') and isinstance(plan_data.content, str):
+        # 2. 如果是 LangChain 的 Message 对象 (如 AIMessage) 或是具备 content 属性的自定义对象
+        #    通过 hasattr 进行鸭子类型 (Duck Typing) 检查，提取其 content 属性
+        logger.debug(f"Extracting plan content from message object of type {type(plan_data).__name__}")
+        return plan_data.content
+    elif isinstance(plan_data, dict):
+        # 3. 如果是一个字典，情况会变得复杂，需要防御性地逐层检查
+        # 首先检查它是否是一个类似 AIMessage 序列化后的字典结构 (包含 content 字段)
+        if "content" in plan_data:
+            if isinstance(plan_data["content"], str):
+                # 3.1 content 本身就是字符串，直接返回
+                logger.debug("Extracting plan content from dict with content field")
+                return plan_data["content"]
+            if isinstance(plan_data["content"], dict):
+                # 3.2 content 嵌套了一个字典，需要将其序列化为 JSON 字符串
+                # 使用 ensure_ascii=False 保证中文字符等不会被转义为 \uXXXX
+                logger.debug("Converting content field dict to JSON string")
+                return json.dumps(plan_data["content"], ensure_ascii=False)
+            else:
+                # 3.3 content 是其他未知类型 (如 list/int 等)，强制转换为字符串作为最终降级方案
+                logger.warning(f"Unexpected type for 'content' field in plan_data dict: {type(plan_data['content']).__name__}, converting to string")
+                return str(plan_data["content"])
+        else:
+            # 3.4 如果字典里没有 content 字段，说明整个字典就是规划数据本身
+            # 直接将整个字典序列化为 JSON 字符串
+            logger.debug("Converting plan dictionary to JSON string")
+            return json.dumps(plan_data)
+    else:
+        # 4. 对于完全未知的类型 (如 List, Integer, 或者自定义类的实例)，
+        #    记录警告日志，并尝试使用内置的 str() 进行兜底转换
+        logger.warning(f"Unexpected plan data type {type(plan_data).__name__}, attempting to convert to string")
+        return str(plan_data)
