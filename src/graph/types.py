@@ -7,7 +7,11 @@ from src.rag import Resource
 
 
 class State(MessagesState):
-    """State for the agent system, extends MessagesState with next field."""
+    """
+    智能体 (Agent) 系统的核心状态对象。
+    继承自 LangGraph 的基础 MessagesState (自带 messages 消息列表管理)，
+    并扩展了用于工作流控制的字段 (如 goto) 以及业务相关的状态数据。
+    """
 
     # Runtime Variables
     locale: str = "en-US"

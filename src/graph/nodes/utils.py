@@ -42,7 +42,7 @@ def preserve_state_meta_fields(state: State) -> dict:
         Dict of meta fields to preserve
     """
     return {
-        "locale": state.get("locale", "zh-CN"),
+        "locale": state.get("locale", "en-US"),
         "research_topic": state.get("research_topic", ""),
         "clarified_research_topic": state.get("clarified_research_topic", ""),
         "clarification_history": state.get("clarification_history", []),
@@ -204,3 +204,389 @@ def extract_plan_content(plan_data: str | dict | Any) -> str:
         #    记录警告日志，并尝试使用内置的 str() 进行兜底转换
         logger.warning(f"Unexpected plan data type {type(plan_data).__name__}, attempting to convert to string")
         return str(plan_data)
+
+import os
+
+from typing import Literal
+from functools import partial
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_core.messages import HumanMessage, ToolMessage
+
+from src.graph.types import State
+from src.config.configuration import Configuration
+from src.llms.llm import get_llm_token_limit_by_type
+from src.config.agents import AGENT_LLM_MAP
+from src.utils.context_manager import ContextManager, validate_message_content
+from src.agents.agents import create_agent
+from src.utils.json_utils import sanitize_tool_response
+
+
+def validate_web_search_usage(messages: list, agent_name: str = "agent") -> bool:
+    """
+    校验 Agent 在执行过程中是否实际调用过 `web_search` 工具。
+    因为“模型说自己搜过”不等于“系统里真的调用过工具”，所以必须做这层校验。
+
+    Args:
+        messages: Agent 执行过程中的消息列表（包含 AIMessage/ToolMessage 等）
+        agent_name: Agent 名称（用于日志标识）
+
+    Returns:
+        bool: 若检测到调用过 `web_search` 返回 True，否则返回 False
+    """
+    # 默认假设未使用搜索工具，后续命中任一证据再置为 True
+    web_search_used = False
+    
+    # 顺序扫描消息流，寻找“调用了 web_search”的证据
+    for message in messages:
+        # 证据 1：收到来自 web_search 的 ToolMessage（最直接）
+        if isinstance(message, ToolMessage) and message.name == "web_search":
+            web_search_used = True
+            logger.info(f"[VALIDATION] {agent_name} received ToolMessage from web_search tool")
+            break
+            
+        # 证据 2：AIMessage 中的 tool_calls 里包含 web_search 调用记录
+        if hasattr(message, 'tool_calls') and message.tool_calls:
+            for tool_call in message.tool_calls:
+                if tool_call.get('name') == "web_search":
+                    web_search_used = True
+                    logger.info(f"[VALIDATION] {agent_name} called web_search tool")
+                    break
+            # 若已命中，提前跳出外层循环，减少无效扫描
+            if web_search_used:
+                break
+                    
+        # 证据 3：兜底检查 message.name 字段是否直接标识为 web_search
+        if hasattr(message, 'name') and message.name == "web_search":
+            web_search_used = True
+            logger.info(f"[VALIDATION] {agent_name} used web_search tool")
+            break
+    
+    # 若最终未命中任何证据，记录告警，便于定位“未触发搜索”的原因
+    if not web_search_used:
+        logger.warning(f"[VALIDATION] {agent_name} did not use web_search tool")
+        
+    # 返回最终校验结果
+    return web_search_used
+
+async def _execute_agent_step(
+    state: State, agent, agent_name: str, config: RunnableConfig = None
+) -> Command[Literal["research_team"]]:
+    """
+    使用指定 Agent 执行“当前计划中的一个步骤”，并回写状态。
+    通过“只拿一个未执行 step”保证按计划顺序推进，而不是并发乱跑。
+    所以不是“执行整份计划”，而是“ 按顺序执行计划中的一个最小单元 ”。
+    """
+    # logger.debug(f"[_execute_agent_step] Starting execution for agent: {agent_name}")
+    
+    # 读取当前计划与历史观察结果，作为本轮执行的基础上下文
+    current_plan = state.get("current_plan")
+    plan_title = current_plan.title
+    observations = state.get("observations", [])
+    # logger.debug(f"[_execute_agent_step] Plan title: {plan_title}, observations count: {len(observations)}")
+
+    # 从计划中找到“第一个尚未执行”的步骤，并同时收集已完成步骤用于提示词拼接
+    current_step = None
+    completed_steps = []
+    for idx, step in enumerate(current_plan.steps):
+        if not step.execution_res:
+            current_step = step
+            # logger.debug(f"[_execute_agent_step] Found unexecuted step at index {idx}: {step.title}")
+            break
+        else:
+            completed_steps.append(step)
+
+    # 若没有可执行步骤，直接返回到 research_team，避免空跑或异常
+    if not current_step:
+        # logger.warning(f"[_execute_agent_step] No unexecuted step found in {len(current_plan.steps)} total steps")
+        return Command(
+            update=preserve_state_meta_fields(state),
+            goto="research_team"
+        )
+
+    # logger.info(f"[_execute_agent_step] Executing step: {current_step.title}, agent: {agent_name}")
+    # logger.debug(f"[_execute_agent_step] Completed steps so far: {len(completed_steps)}")
+
+    # 将已完成步骤整理成结构化文本，帮助当前步骤继承上下文与历史发现
+    completed_steps_info = ""
+    if completed_steps:
+        completed_steps_info = "# Completed Research Steps\n\n"
+        for i, step in enumerate(completed_steps):
+            completed_steps_info += f"## Completed Step {i + 1}: {step.title}\n\n"
+            completed_steps_info += f"<finding>\n{step.execution_res}\n</finding>\n\n"
+
+    # 组装 Agent 输入：研究主题 + 已完成步骤摘要 + 当前步骤 + 语言区域
+    agent_input = {
+        "messages": [
+            HumanMessage(
+                content=f"# Research Topic\n\n{plan_title}\n\n{completed_steps_info}# Current Step\n\n## Title\n\n{current_step.title}\n\n## Description\n\n{current_step.description}\n\n## Locale\n\n{state.get('locale', 'en-US')}"
+            )
+        ]
+    }
+
+    # 针对 researcher 角色补充额外指令（资源文件提示 + 引用规范约束）
+    if agent_name == "researcher":
+        # 若用户提供了资源文件，强制提醒优先使用 local_search_tool
+        if state.get("resources"):
+            resources_info = "**The user mentioned the following resource files:**\n\n"
+            for resource in state.get("resources"):
+                resources_info += f"- {resource.title} ({resource.description})\n"
+
+            agent_input["messages"].append(
+                HumanMessage(
+                    content=resources_info
+                    + "\n\n"
+                    + "You MUST use the **local_search_tool** to retrieve the information from the resource files.",
+                )
+            )
+
+        # 统一引用输出格式，避免正文内联引用造成可读性下降
+        agent_input["messages"].append(
+            HumanMessage(
+                content="IMPORTANT: DO NOT include inline citations in the text. Instead, track all sources and include a References section at the end using link reference format. Include an empty line between each citation for better readability. Use this format for each reference:\n- [Source Title](URL)\n\n- [Another Source](URL)",
+                name="system",
+            )
+        )
+
+    # 读取并校验递归限制：环境变量合法且为正则使用，否则回退默认值
+    default_recursion_limit = 25
+    try:
+        env_value_str = os.getenv("AGENT_RECURSION_LIMIT", str(default_recursion_limit))
+        parsed_limit = int(env_value_str)
+
+        if parsed_limit > 0:
+            recursion_limit = parsed_limit
+            # logger.info(f"Recursion limit set to: {recursion_limit}")
+        else:
+            # logger.warning(
+            #     f"AGENT_RECURSION_LIMIT value '{env_value_str}' (parsed as {parsed_limit}) is not positive. "
+            #     f"Using default value {default_recursion_limit}."
+            # )
+            recursion_limit = default_recursion_limit
+    except ValueError:
+        # raw_env_value = os.getenv("AGENT_RECURSION_LIMIT")
+        # logger.warning(
+        #     f"Invalid AGENT_RECURSION_LIMIT value: '{raw_env_value}'. "
+        #     f"Using default value {default_recursion_limit}."
+        # )
+        recursion_limit = default_recursion_limit
+
+    # logger.info(f"Agent input: {agent_input}")
+    
+    # 调用前先做消息内容校验，防止 content 字段类型不合法导致模型调用失败
+    try:
+        validated_messages = validate_message_content(agent_input["messages"])
+        agent_input["messages"] = validated_messages
+    except Exception as validation_error:
+        logger.error(f"Error validating agent input messages: {validation_error}")
+    
+    # 应用上下文压缩（Issue #721）：防止输入超过模型 token 上限
+    llm_token_limit = get_llm_token_limit_by_type(AGENT_LLM_MAP[agent_name])
+    if llm_token_limit:
+        # 压缩前做一个粗略 token 估算（按空格分词统计）
+        # token_count_before = sum(
+        #     len(str(msg.content).split()) for msg in agent_input.get("messages", []) if hasattr(msg, "content")
+        # )
+        # 保留前缀关键消息并压缩其余内容
+        compressed_state = ContextManager(llm_token_limit, preserve_prefix_message_count=3).compress_messages(
+            {"messages": agent_input["messages"]}
+        )
+        # 使用压缩后的消息作为最终输入
+        agent_input["messages"] = compressed_state.get("messages", [])
+        # 压缩后再次估算 token，便于观察压缩效果
+        # token_count_after = sum(
+        #     len(str(msg.content).split()) for msg in agent_input.get("messages", []) if hasattr(msg, "content")
+        # )
+        # logger.info(
+        #     f"Context compression for {agent_name}: {len(compressed_state.get('messages', []))} messages, "
+        #     f"estimated tokens before: ~{token_count_before}, after: ~{token_count_after}"
+        # )
+    
+    # 异步调用 Agent 执行当前步骤；递归限制用于约束图内调用深度
+    try:
+        result = await agent.ainvoke(
+            input=agent_input, config={"recursion_limit": recursion_limit}
+        )
+    except Exception as e:
+        # import traceback
+
+        # error_traceback = traceback.format_exc()
+        # error_message = f"Error executing {agent_name} agent for step '{current_step.title}': {str(e)}"
+        # logger.exception(error_message)
+        # logger.error(f"Full traceback:\n{error_traceback}")
+        
+        # 针对 content 相关字段缺失报错，输出更细粒度诊断信息
+        # if "Field required" in str(e) and "content" in str(e):
+        #     logger.error(f"Message content validation error detected")
+        #     for i, msg in enumerate(agent_input.get('messages', [])):
+        #         logger.error(f"Message {i}: type={type(msg).__name__}, "
+        #                     f"has_content={hasattr(msg, 'content')}, "
+        #                     f"content_type={type(msg.content).__name__ if hasattr(msg, 'content') else 'N/A'}, "
+        #                     f"content_len={len(str(msg.content)) if hasattr(msg, 'content') and msg.content else 0}")
+
+        # 生成可读的错误结果并写入当前步骤，保证流程可恢复而非直接崩溃
+        detailed_error = f"[ERROR] {agent_name.capitalize()} Agent Error\n\nStep: {current_step.title}\n\nError Details:\n{str(e)}\n\nPlease check the logs for more information."
+        current_step.execution_res = detailed_error
+
+        # 回写错误消息与观察结果，并回到 research_team 继续后续调度
+        return Command(
+            update={
+                "messages": [
+                    HumanMessage(
+                        content=detailed_error,
+                        name=agent_name,
+                    )
+                ],
+                "observations": observations + [detailed_error],
+                **preserve_state_meta_fields(state),
+            },
+            goto="research_team",
+        )
+
+    # 处理成功结果：取最后一条消息作为本步骤输出主体
+    response_content = result["messages"][-1].content
+    
+    # 清洗响应文本，移除异常 token/噪声并在必要时截断
+    response_content = sanitize_tool_response(str(response_content))
+    
+    # logger.debug(f"{agent_name.capitalize()} full response: {response_content}")
+
+    # researcher 角色可选启用“是否调用过 web_search”的执行校验
+    web_search_validated = True
+    should_validate = agent_name == "researcher"
+    validation_info = ""
+
+    if should_validate:
+        # 从运行配置读取校验开关
+        configurable = Configuration.from_runnable_config(config) if config else Configuration()
+        # 若强制校验开启且 web_search 功能本身开启，则执行校验
+        if configurable.enforce_researcher_search and configurable.enable_web_search:
+            web_search_validated = validate_web_search_usage(result["messages"], agent_name)
+            
+            # 若未使用 web_search，则给 observations 附加警告信息提醒人工复核
+            if not web_search_validated:
+                # logger.warning(f"[VALIDATION] Researcher did not use web_search tool. Adding reminder to response.")
+                validation_info = (
+                    "\n\n[WARNING] This research was completed without using the web_search tool. "
+                    "Please verify that the information provided is accurate and up-to-date."
+                    "\n\n[VALIDATION WARNING] Researcher did not use the web_search tool as recommended."
+                )
+
+    # 将本轮输出写回当前步骤，标记该步骤已执行完成
+    current_step.execution_res = response_content
+    # logger.info(f"Step '{current_step.title}' execution completed by {agent_name}")
+
+    # 保留 Agent 返回的全部消息（含中间工具调用与工具结果），便于前端完整流式展示
+    agent_messages = result.get("messages", [])
+    # logger.debug(
+    #     f"{agent_name.capitalize()} returned {len(agent_messages)} messages. "
+    #     f"Message types: {[type(msg).__name__ for msg in agent_messages]}"
+    # )
+    
+    # 统计工具消息数量，便于评估该步骤的工具使用强度
+    # tool_message_count = sum(1 for msg in agent_messages if isinstance(msg, ToolMessage))
+    # if tool_message_count > 0:
+    #     logger.info(
+    #         f"{agent_name.capitalize()} agent made {tool_message_count} tool calls. "
+    #         f"All tool results will be preserved and streamed to frontend."
+    #     )
+
+    # 回写消息与观察结果，并路由回 research_team 推进整体工作流
+    return Command(
+        update={
+            "messages": agent_messages,
+            "observations": observations + [response_content + validation_info],
+            **preserve_state_meta_fields(state),
+        },
+        goto="research_team",
+    )
+
+async def setup_and_execute_agent_step(
+    state: State,
+    config: RunnableConfig,
+    agent_type: str,
+    default_tools: list,
+) -> Command[Literal["research_team"]]:
+    """准备并执行一次 Agent 步骤：先装配 Agent，再调用单步执行器。
+
+    该函数抽取了 researcher_node 和 coder_node 的共用逻辑：
+    1. 基于 agent_type 过滤并装配 MCP 工具
+    2. 组装带上下文压缩钩子的 Agent
+    3. 执行当前计划中的下一步并返回 Command
+
+    Args:
+        state: 当前工作流状态
+        config: 可运行配置（包含 MCP/中断等参数）
+        agent_type: Agent 类型（如 "researcher" 或 "coder"）
+        default_tools: 默认工具列表（基础能力集合）
+
+    Returns:
+        Command: 用于更新状态并回到 research_team
+    """
+    # 将 RunnableConfig 解析为项目内部统一配置对象，便于后续取字段
+    configurable = Configuration.from_runnable_config(config)
+    # 存放“当前 agent 可接入”的 MCP 服务器配置
+    mcp_servers = {}
+    # 记录工具名 -> 所属 MCP 服务名，用于后续给工具描述打标签
+    enabled_tools = {}
+    # 复制默认工具列表，避免原列表被原地修改产生副作用
+    loaded_tools = default_tools[:]
+    
+    # 从状态中读取 locale 并传给 create_agent（修复 #743 的语言获取问题）
+    locale = state.get("locale", "en-US")
+
+    # 解析 MCP 配置：仅提取当前 agent_type 允许接入且有启用工具的服务器
+    if configurable.mcp_settings:
+        # 遍历所有 MCP 服务器定义
+        for server_name, server_config in configurable.mcp_settings["servers"].items():
+            # 过滤条件：
+            # 1) 至少配置了 enabled_tools
+            # 2) 当前 agent_type 在 add_to_agents 白名单中
+            if (
+                server_config["enabled_tools"]
+                and agent_type in server_config["add_to_agents"]
+            ):
+                # 仅保留创建 MCP 客户端所需的关键字段，避免把无关配置透传下去
+                mcp_servers[server_name] = {
+                    k: v
+                    for k, v in server_config.items()
+                    if k in ("transport", "command", "args", "url", "env", "headers")
+                }
+                # 建立“工具 -> 服务”映射，后续用于筛选工具并补充来源信息
+                for tool_name in server_config["enabled_tools"]:
+                    enabled_tools[tool_name] = server_name
+
+    # 如果存在可用 MCP 服务，则动态加载其工具并合并到 loaded_tools
+    if mcp_servers:
+        # 使用多服务器 MCP 客户端统一拉取工具列表
+        client = MultiServerMCPClient(mcp_servers)
+        # 异步获取所有 MCP 工具定义
+        all_tools = await client.get_tools()
+        # 仅保留配置中允许的工具，并追加到最终工具列表
+        for tool in all_tools:
+            if tool.name in enabled_tools:
+                # 在描述中写入来源服务名，方便模型理解工具来源与职责
+                tool.description = (
+                    f"Powered by '{enabled_tools[tool.name]}'.\n{tool.description}"
+                )
+                # 将 MCP 工具并入可用工具集合
+                loaded_tools.append(tool)
+
+    # 获取当前 agent 对应模型的 token 上限，用于后续上下文压缩
+    llm_token_limit = get_llm_token_limit_by_type(AGENT_LLM_MAP[agent_type])
+    # 构建 pre_model_hook：在每次模型调用前压缩消息，降低上下文溢出风险
+    pre_model_hook = partial(ContextManager(llm_token_limit, 3).compress_messages)
+    # 创建 Agent：注入角色类型、工具列表、压缩钩子、工具中断配置与 locale
+    agent = create_agent(
+        agent_type,
+        agent_type,
+        loaded_tools,
+        agent_type,
+        pre_model_hook,
+        interrupt_before_tools=configurable.interrupt_before_tools,
+        locale=locale,
+    )
+    # 将已装配好的 Agent 交给单步执行器执行当前计划步骤
+    return await _execute_agent_step(state, agent, agent_type, config)

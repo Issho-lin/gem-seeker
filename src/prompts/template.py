@@ -14,7 +14,7 @@ env = Environment(
 )
 
 def apply_prompt_template(
-    prompt_name: str, state: AgentState, configurable: Configuration = None, locale: str = "zh-CN"
+    prompt_name: str, state: AgentState, configurable: Configuration = None, locale: str = "en-US"
 ) -> list:
     """
     将模板变量应用到 Prompt 模板中，并返回格式化后的消息列表（含 System Prompt 和历史对话）。

@@ -28,9 +28,31 @@ def astream_workflow_generator(
     enable_deep_thinking: bool,
     enable_clarification: bool,
     max_clarification_rounds: int,
-    locale: str = "zh-CN",
+    locale: str = "en-US",
     interrupt_before_tools: Optional[List[str]] = None,
 ):
+    """
+    组装并执行工作流输入，支持普通启动与中断恢复两种入口。
+
+    Args:
+        messages: 对话消息历史列表，通常包含用户/助手多轮上下文。
+        thread_id: 当前工作流线程 ID，用于状态隔离与日志追踪。
+        resources: 外部注入的参考资源列表（RAG 检索可用上下文）。
+        max_plan_iterations: 计划允许重规划的最大轮次（防止无限循环）。
+        max_step_num: 单次计划允许的最大步骤数（约束任务复杂度）。
+        max_search_results: 每次搜索工具调用允许返回的最大结果数。
+        auto_accepted_plan: 是否自动接受计划；为 False 时可进入人工确认流程。
+        interrupt_feedback: 人工中断后恢复时附带的反馈文本。
+        mcp_settings: MCP 相关配置字典（模型上下文/工具协议参数）。
+        enable_background_investigation: 是否启用背景调查节点。
+        enable_web_search: 是否允许图内调用 Web 搜索工具。
+        report_style: 最终报告风格枚举（如简洁/详细等）。
+        enable_deep_thinking: 是否启用深度思考模式。
+        enable_clarification: 是否启用需求澄清流程。
+        max_clarification_rounds: 允许的最大澄清轮数。
+        locale: 语言区域设置，影响提示词和输出语言（默认 en-US）。
+        interrupt_before_tools: 在指定工具调用前触发中断的人机协作配置。
+    """
     # 重建澄清(Clarification)历史记录。在复杂的 AI 任务中，如果用户的需求不明确，
     # AI 可能会先反问用户，这个步骤用于从消息历史中提取这些“澄清问答”的上下文。
     # 删除AI的信息，只保留用户的消息

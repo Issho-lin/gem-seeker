@@ -1,9 +1,46 @@
 import logging
-from typing import Type, TypeVar, Any
+from typing import Type, TypeVar, Any, Callable
+import functools
 
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+def log_io(func: Callable) -> Callable:
+    """
+    这是一个函数装饰器，用于在工具函数执行前后记录输入参数与输出结果。
+
+    Args:
+        func: 需要被装饰的原始工具函数；装饰后会在调用前记录入参、调用后记录返回值。
+
+    Returns:
+        返回包装后的函数；该函数会保留原函数签名信息并自动附加 I/O 日志能力。
+    """
+
+    # 使用 wraps 保留原函数的 __name__、__doc__ 等元信息，避免装饰后丢失可读性。
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # 读取被装饰函数的名称，用于构建统一日志前缀。
+        func_name = func.__name__
+        # 将位置参数与关键字参数统一格式化为字符串，便于单行写入日志。
+        params = ", ".join(
+            [*(str(arg) for arg in args), *(f"{k}={v}" for k, v in kwargs.items())]
+        )
+        # 在函数真正执行前记录“调用了哪个工具函数 + 传入了哪些参数”。
+        logger.info(f"Tool {func_name} called with parameters: {params}")
+
+        # 调用原始函数并接收返回结果；这里不改变原函数任何业务行为。
+        result = func(*args, **kwargs)
+
+        # 在函数执行后记录输出，便于排查链路与复现问题。
+        logger.info(f"Tool {func_name} returned: {result}")
+
+        # 将原始结果原样返回给上游调用方。
+        return result
+
+    # 返回包装函数，使 @log_io 可以作为标准装饰器使用。
+    return wrapper
+
 
 class LoggedToolMixin:
     """一个混入类（Mixin），专门用于为任何工具动态添加日志记录功能。"""

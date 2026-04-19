@@ -13,7 +13,7 @@ from langchain_deepseek import ChatDeepSeek
 from src.llms.providers.dashscope import ChatDashscope
 from src.config.agents import LLMType
 from src.config.loader import load_yaml_config
-from src.llms.config import ALLOWED_LLM_CONFIG_KEYS
+from src.llms.config import ALLOWED_LLM_CONFIG_KEYS, get_model_token_limit_defaults
 
 logger = logging.getLogger(__name__)
 
@@ -169,11 +169,99 @@ def _create_llm_use_conf(llm_type: LLMType, conf: Dict[str, Any]) -> BaseChatMod
 def get_llm_by_type(llm_type: LLMType) -> BaseChatModel:
     """
     根据类型获取大语言模型 (LLM) 实例。如果已缓存，则返回缓存实例。
+    (类似于单例模式或静态工厂方法，避免重复实例化导致资源浪费)
     """
+    # 检查内存中的全局缓存字典 _llm_cache 是否已经存在该类型的 LLM 实例
     if llm_type in _llm_cache:
+        # 如果存在，直接返回缓存的实例 (Cache Hit)
         return _llm_cache[llm_type]
 
+    # Cache Miss 的情况：从文件系统中加载 YAML 配置文件
     conf = load_yaml_config(_get_config_file_path())
+    # 根据读取到的配置和请求的类型，实例化一个新的 LLM 对象
     llm = _create_llm_use_conf(llm_type, conf)
+    # 将新实例化的 LLM 对象存入全局缓存字典中，以便下次直接复用
     _llm_cache[llm_type] = llm
+    # 返回新实例化的 LLM 对象
     return llm
+
+
+def _infer_token_limit_from_model(model_name: str) -> int:
+    """
+    从模型名称推断出一个合理的 token 限制。
+    当配置文件中没有显式配置 token_limit 时，这个兜底机制能防止上下文溢出错误。
+    
+    Args:
+        model_name: 配置文件中的模型名称
+        
+    Returns:
+        基于已知模型能力返回一个保守的 token 限制值
+    """
+    # 防御性编程：如果传入的模型名称为空，直接返回一个安全默认值
+    if not model_name:
+        return 100000  # Safe default (安全默认值，通常主流模型都支持 100k 以上)
+    
+    # 将模型名称转为小写，以便进行不区分大小写的子串匹配
+    model_name_lower = model_name.lower()
+    # 从配置或常量中获取预设的各大模型 token 限制字典
+    defaults = get_model_token_limit_defaults()
+    
+    # Try exact or prefix matches
+    # 遍历预设字典，尝试进行关键字匹配 (例如只要包含 'gpt-4' 就给 128k)
+    for key, limit in defaults.items():
+        # 如果预设的 key (如 'claude-3') 存在于当前模型名称中
+        if key in model_name_lower:
+            # 则返回该模型对应的安全 token 上限
+            return limit
+    
+    # Return safe default if no match found
+    # 如果遍历完所有预设规则都没有匹配上，则返回字典中配置的全局通用默认值
+    return defaults["default"]
+
+
+def get_llm_token_limit_by_type(llm_type: str) -> int:
+    """
+    获取指定大语言模型 (LLM) 类型的最大 token 限制。
+    
+    优先级顺序:
+    1.conf.yaml配置文件中显式配置的 token_limit，最高优先级
+    2. 根据模型名称推断出的已知能力上限
+    3. 绝对安全的兜底默认值：10万 token
+    
+    这能在即使没有配置 token_limit 的情况下，有效防止 token 上下文溢出错误 。
+
+    Args:
+        llm_type (str): LLM 的类别 (e.g., 'basic', 'reasoning', 'vision', 'code').
+
+    Returns:
+        int: 指定大语言模型类别的最大 token 限制（通常是一个保守的估计值）。
+    """
+    # 获取 LLM 类型到配置键名的映射字典 (例如 'basic' 对应 'basic_model_config')
+    llm_type_config_keys = _get_llm_type_config_keys()
+    # 根据传入的类型找到对应的配置键名
+    config_key = llm_type_config_keys.get(llm_type)
+
+    # 从文件系统中加载并解析完整的 YAML 配置文件
+    conf = load_yaml_config(_get_config_file_path())
+    # 获取该特定模型类别的配置块，如果不存在则默认为空字典
+    model_config = conf.get(config_key, {})
+    
+    # First priority: explicitly configured token_limit
+    # 第一优先级：用户在 YAML 中显式配置了 `token_limit` 字段
+    if "token_limit" in model_config:
+        configured_limit = model_config["token_limit"]
+        # 如果配置的值不为空，则直接使用用户的显式配置
+        if configured_limit is not None:
+            return configured_limit
+    
+    # Second priority: infer from model name
+    # 第二优先级：如果用户没配置 token_limit，则尝试获取用户配置的模型名称 (如 "gpt-4o")
+    model_name = model_config.get("model")
+    if model_name:
+        # 调用智能推断函数，根据模型名字猜出一个合理的 token 上限
+        inferred_limit = _infer_token_limit_from_model(model_name)
+        return inferred_limit
+    
+    # Fallback: safe default
+    # 最终兜底：如果既没配置 limit，也没配置 model 名字，返回全局最安全的默认值 (100k)
+    return get_model_token_limit_defaults()["default"]
